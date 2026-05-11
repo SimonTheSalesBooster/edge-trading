@@ -49,9 +49,13 @@ Equities: RBLX, HOOD, PTIR, NFLX, SOFI (30 delta)
 ### Put Spread Watchlist (Defined Risk, 10-wide)
 META, MA, V, NVDA, AMD, GOOG, PLTR, AAPL, AMZN, MSFT, ANET, TSLA, AVGO, ORCL
 
+---
+
 ## Execution — Morning Session
 
-### Step 1: Get Google access token
+### Step 1: Fetch token + read entire portfolio in one call
+
+Run this single bash block. It fetches the OAuth token and reads all three portfolio tabs via the Sheets batch API in one HTTP request, then echoes the JSON so you can parse it.
 
 ```bash
 source ~/.claude/.env
@@ -60,36 +64,36 @@ ACCESS_TOKEN=$(curl -s -X POST https://oauth2.googleapis.com/token \
   -d "client_secret=$GOOGLE_CLIENT_SECRET" \
   -d "refresh_token=$GOOGLE_REFRESH_TOKEN" \
   -d "grant_type=refresh_token" | python3 -c "import sys,json; print(json.load(sys.stdin)['access_token'])")
+
+curl -s "https://sheets.googleapis.com/v4/spreadsheets/$INCOME_PORTFOLIO_SHEET_ID/values:batchGet\
+?ranges=Results%21A1%3AZ200\
+&ranges=CSP%21A1%3AZ200\
+&ranges=Credit%20Spreads%21A1%3AZ200" \
+  -H "Authorization: Bearer $ACCESS_TOKEN"
 ```
 
-### Step 2: Read the portfolio
+From the single JSON response extract:
+- **Results tab**: YTD closed P/L, monthly performance, win rates
+- **CSP tab**: rows where Status = "Open" (symbol, open date, expiration, strike, premium, contracts, cash reserve, P/L, days held)
+- **Credit Spreads tab**: rows where Status = "Open" (same fields)
 
-Read all tabs from the Income Portfolio sheet (`$INCOME_PORTFOLIO_SHEET_ID`):
-- **Results tab** .. YTD P/L, monthly performance
-- **CSP tab** .. filter Status = "Open" for current cash-secured puts
-- **Credit Spreads tab** .. filter Status = "Open" for current spreads
+### Step 2: One market data search
 
-Extract:
-- Open positions: symbol, open date, expiration, strike, premium, contracts, cash reserve, P/L, days held
-- YTD performance: total closed P/L, monthly average, current month P/L
-- Win rate from the CSP tab header
+Run **one** WebSearch covering everything needed: current VIX level, prices for all open position symbols, and prices for any watchlist symbols not already in open positions. Frame the query to get all of them in a single result, e.g.:
 
-### Step 3: Check market conditions
+> "VIX index level today [SYMBOL1] [SYMBOL2] ... stock price"
 
-Use WebSearch:
-1. Current VIX level
-2. Current prices for all open position symbols
-3. Current prices for watchlist symbols without open positions (trade candidates)
-
-Determine regime:
+Determine regime from VIX:
 - VIX < 15: "Low vol .. favor credit spreads"
 - VIX 15-20: "Normal vol .. balanced CSP and spreads"
 - VIX 20-30: "Elevated vol .. favor CSPs, increase allocation"
 - VIX > 30: "High vol .. maximum CSP allocation, premium is rich"
 
-### Step 4: Review open positions
+### Step 3: Analyze + build the daily briefing (no tool calls)
 
-For each position calculate:
+Using only data already in context from Steps 1-2:
+
+**Position review** -- for each open position calculate:
 - Days remaining to expiration
 - Days held since open
 
@@ -100,16 +104,8 @@ Flag any position that is:
 - At 50%+ of max profit (consider closing early)
 - Underlying moved significantly toward strike
 
-Print a position review table with Symbol, Strike, Exp, Days Left, Days Held, P/L, and Action Needed.
+**Trade ideas** -- from watchlist symbols without open positions, pick 2-3 candidates matching the VIX regime. Use prices from Step 2 and approximate 30-delta premium at ~45 DTE:
 
-### Step 5: Suggest today's trades
-
-Based on the watchlist, current VIX, and symbols without open positions:
-1. Identify candidates (no current position)
-2. Check VIX regime for CSP vs spread bias
-3. For each candidate, search for current price and approximate 45-DTE premium at 30 delta
-
-Suggest 2-3 specific trades:
 ```
 TODAY'S TRADE IDEAS (VIX: {level} -- {regime})
 
@@ -120,19 +116,10 @@ TODAY'S TRADE IDEAS (VIX: {level} -- {regime})
    Why: {rationale}
 ```
 
-### Step 6: Trading plan check
+**Trading plan check** -- one data-backed observation. Rotate through: win rate trend, average holding period vs day 21 target, concentration risk, return consistency, watchlist optimization, sizing discipline.
 
-Identify ONE improvement based on the data. Rotate through:
-- Win rate trend
-- Average holding period vs day 21 target
-- Concentration risk
-- Return consistency
-- Watchlist optimization
-- Sizing discipline
+**Full briefing output:**
 
-### Step 7: Print the daily summary
-
-Clean briefing format:
 ```
 TRADING BUDDY -- {date}
 
@@ -157,52 +144,79 @@ TRADING PLAN CHECK
 {one data-backed observation}
 ```
 
-### Step 8: Post to Discord
+### Step 4: Post to Discord + log to Obsidian in one call
 
-Send a condensed version to Discord #trading:
+Send the condensed Discord summary and append the Obsidian entry in a single bash block:
+
 ```bash
 source ~/.claude/.env
+# Discord
 curl -s -X POST "$DISCORD_WEBHOOK_TRADING" \
   -H "Content-Type: application/json" \
   -d "{\"content\": \"**EDGE MORNING -- {date}**\nVIX: {level} ({regime})\nOpen: {count} positions | YTD: \${closed_pnl}\n{urgent actions}\n{1-2 trade ideas}\"}"
+
+# Obsidian log (append)
+VAULT_DIR="$HOME/Documents/Obsidian"
+NOTE="$VAULT_DIR/Board Meetings/$(date +%Y-%m-%d).md"
+mkdir -p "$(dirname "$NOTE")"
+cat >> "$NOTE" <<'OBSIDIAN'
+## Edge Morning Session -- {HH:MM}
+{briefing summary}
+OBSIDIAN
 ```
+
+---
 
 ## Execution — Afternoon Session (15:25)
 
-The afternoon session is tactical.. markets are live, decisions need to be made before close.
+### Step 1: Fetch token + read portfolio in one call
 
-### Steps 1-2: Same as morning
+Same single bash block as morning Step 1 -- reuse it verbatim.
 
-Get access token and read portfolio (same as above).
+### Step 2: One afternoon market search
 
-### Step 3: Afternoon market check
+Run **one** WebSearch covering: current VIX level and intraday change, current prices for all open position symbols, any significant market news affecting holdings. Single query, all symbols at once.
 
-Use WebSearch:
-1. Current VIX level and change since open
-2. Current prices for ALL open position symbols
-3. Any significant market news affecting holdings
+### Step 3: Afternoon analysis + briefing (no tool calls)
 
-### Step 4: Afternoon analysis
+Using only data already in context:
 
-For each open position:
-- Calculate current P/L vs morning
-- Flag positions hitting management thresholds:
-  - 50%+ of max profit .. close winner
-  - Day 21+ .. time to manage
-  - Within 5 days of expiration .. urgent
-  - Underlying moved significantly toward strike .. roll or close
-  - Loss > 2x premium collected .. review
+For each open position calculate current P/L vs morning and flag management thresholds:
+- 50%+ of max profit .. close winner
+- Day 21+ .. time to manage
+- Within 5 days of expiration .. urgent
+- Underlying moved significantly toward strike .. roll or close
+- Loss > 2x premium collected .. review
 
-### Step 5: Post to Discord
+Build the afternoon briefing:
 
-Post to Discord #trading (2000 char limit.. split if needed):
+```
+EDGE AFTERNOON -- {date}
+VIX: {level} (change: {direction})
+Target allocation: {X}% | Actual: {Y}%
+
+POSITIONS UPDATE
+{table}
+
+MANAGEMENT ACTIONS
+{actions or "No actions needed."}
+```
+
+### Step 4: Post to Discord + log to Obsidian in one call
+
 ```bash
 source ~/.claude/.env
+# Discord (2000 char limit.. split content if needed)
 curl -s -X POST "$DISCORD_WEBHOOK_TRADING" \
   -H "Content-Type: application/json" \
   -d "{\"content\": \"**EDGE AFTERNOON -- {date}**\nVIX: {level} (change: {direction})\nTarget allocation: {X}% | Actual: {Y}%\n\nPOSITIONS UPDATE\n{table}\n\nMANAGEMENT ACTIONS\n{actions}\"}"
+
+# Obsidian log (append)
+VAULT_DIR="$HOME/Documents/Obsidian"
+NOTE="$VAULT_DIR/Board Meetings/$(date +%Y-%m-%d).md"
+mkdir -p "$(dirname "$NOTE")"
+cat >> "$NOTE" <<'OBSIDIAN'
+## Edge Afternoon Session -- {HH:MM}
+{briefing summary}
+OBSIDIAN
 ```
-
-### Step 6: Log to Obsidian
-
-Append to today's board meeting file in the Obsidian vault under `## Edge Afternoon Session -- HH:MM`.
